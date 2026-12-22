@@ -6,6 +6,8 @@ import io
 import math
 import re
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from bisect import bisect_right
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -22,6 +24,9 @@ except KeyError:
 
 gmaps = googlemaps.Client(key=GMAPS_API_KEY)
 
+# El servidor de Streamlit puede estar en otra zona horaria (normalmente UTC)
+ZONA = ZoneInfo("Europe/Madrid")
+
 # --- FUNCIONES AUXILIARES ---
 def calcular_bearing(lat1, lon1, lat2, lon2):
     lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
@@ -31,24 +36,46 @@ def calcular_bearing(lat1, lon1, lat2, lon2):
     initial_bearing = math.atan2(x, y)
     return (math.degrees(initial_bearing) + 360) % 360
 
-def redondear_hora(dt):
-    if dt.minute >= 30:
-        dt += timedelta(hours=1)
-    return dt.replace(minute=0, second=0, microsecond=0)
+def obtener_previsiones(puntos):
+    """Pide en una sola llamada la previsión horaria de todos los puntos (lat, lon)."""
+    params = {
+        "latitude": ",".join(f"{lat:.4f}" for lat, _ in puntos),
+        "longitude": ",".join(f"{lon:.4f}" for _, lon in puntos),
+        "hourly": "wind_speed_10m,wind_direction_10m,wind_gusts_10m",
+        "forecast_days": 16,
+        "timeformat": "unixtime",
+    }
+    respuesta = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=30)
+    respuesta.raise_for_status()
+    datos = respuesta.json()
+    return datos if isinstance(datos, list) else [datos]
 
-def obtener_datos_viento_futuro(lat, lon, hora_estimada):
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&hourly=windspeed_10m,winddirection_10m&timezone=auto"
-    response = requests.get(url).json()
-    if 'hourly' in response:
-        tiempos = response['hourly']['time']
-        hora_redondeada = redondear_hora(hora_estimada)
-        hora_str = hora_redondeada.strftime('%Y-%m-%dT%H:00')
-        try:
-            indice = tiempos.index(hora_str)
-            return response['hourly']['windspeed_10m'][indice], response['hourly']['winddirection_10m'][indice]
-        except ValueError:
-            return 0, 0
-    return 0, 0
+def viento_en_instante(prevision, momento):
+    """Interpola el viento al minuto exacto. Devuelve (velocidad, dirección, racha) o None."""
+    horas = prevision["hourly"]["time"]
+    t = momento.timestamp()
+    i = bisect_right(horas, t) - 1
+    if i < 0 or i + 1 >= len(horas):
+        return None
+    f = (t - horas[i]) / (horas[i + 1] - horas[i])
+
+    vectores, rachas = [], []
+    for j in (i, i + 1):
+        vel = prevision["hourly"]["wind_speed_10m"][j]
+        direccion = prevision["hourly"]["wind_direction_10m"][j]
+        racha = prevision["hourly"]["wind_gusts_10m"][j]
+        if vel is None or direccion is None or racha is None:
+            return None
+        rad = math.radians(direccion)
+        vectores.append((vel * math.sin(rad), vel * math.cos(rad)))
+        rachas.append(racha)
+
+    # Se interpolan los vectores, no los grados (entre 350° y 10° está el norte, no el sur)
+    x = vectores[0][0] * (1 - f) + vectores[1][0] * f
+    y = vectores[0][1] * (1 - f) + vectores[1][1] * f
+    return (math.hypot(x, y),
+            (math.degrees(math.atan2(x, y)) + 360) % 360,
+            rachas[0] * (1 - f) + rachas[1] * f)
 
 def crear_flecha(lat, lon, dir_viento, longitud):
     """Segmentos de una flecha centrada en (lat, lon) que apunta HACIA donde sopla el viento.
@@ -72,10 +99,13 @@ def crear_flecha(lat, lon, dir_viento, longitud):
 col1, col2 = st.columns(2)
 with col1:
     origen = st.text_input("Origen", placeholder="Ej. València")
-    fecha_salida = st.date_input("Fecha de salida", datetime.today())
+    fecha_salida = st.date_input("Fecha de salida", datetime.now(ZONA).date())
 with col2:
     destino = st.text_input("Destino", placeholder="Ej. Cullera")
-    hora_salida_input = st.time_input("Hora de salida", datetime.now().time())
+    # Se guarda al abrir la app para que no cambie sola con cada interacción
+    if "hora_inicial" not in st.session_state:
+        st.session_state.hora_inicial = datetime.now(ZONA).time().replace(second=0, microsecond=0)
+    hora_salida_input = st.time_input("Hora de salida", st.session_state.hora_inicial, step=300)
 
 vel_media = st.number_input("Velocidad media estimada (km/h)", min_value=1.0, value=25.0, step=1.0)
 evitar_peajes = st.checkbox("Evitar peajes de pago", value=False)
@@ -86,7 +116,7 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
         st.warning("Por favor, introduce origen y destino.")
     else:
         with st.spinner('Calculando tiempos, elevación y vectores aerodinámicos...'):
-            hora_actual_ruta = datetime.combine(fecha_salida, hora_salida_input)
+            hora_actual_ruta = datetime.combine(fecha_salida, hora_salida_input, tzinfo=ZONA)
             
             # Petición a Google Maps (incluyendo la lógica de evitar peajes si la casilla existe)
             try:
@@ -122,13 +152,19 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                 x_dist = []
                 y_elev = []
                 y_wind = []
+                horas_paso, rachas = [], []
                 coords_muestras = []  # (lat, lon) de cada muestra
                 viento_muestras = []  # (velocidad, dirección, rumbo de la ruta)
                 
-                dist_clima_acumulada = 1000 # Forzamos la lectura de Open-Meteo en el punto 0
-                FRECUENCIA_CLIMA_KM = 15  # una consulta meteorológica cada 15 km
-                vel_viento_actual, dir_viento_actual = 0, 0
                 elevacion_total = 0
+                sin_datos = 0
+
+                try:
+                    previsiones = obtener_previsiones(
+                        [(d['location']['lat'], d['location']['lng']) for d in datos_elevacion])
+                except Exception as e:
+                    st.error(f"Error con Open-Meteo: {e}")
+                    st.stop()
                 
                 for i in range(muestras):
                     lat = datos_elevacion[i]['location']['lat']
@@ -154,14 +190,15 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                         prev_lon = datos_elevacion[i-1]['location']['lng']
                         bearing = calcular_bearing(prev_lat, prev_lon, lat, lon)
                     
-                    # Caché meteorológica: consulta Open-Meteo solo cada FRECUENCIA_CLIMA_KM
-                    if dist_clima_acumulada >= FRECUENCIA_CLIMA_KM:
-                        tiempo_horas = dist_acumulada / vel_media
-                        hora_estimada = hora_actual_ruta + timedelta(hours=tiempo_horas)
-                        vel_viento_actual, dir_viento_actual = obtener_datos_viento_futuro(lat, lon, hora_estimada)
-                        dist_clima_acumulada = 0
-                    
-                    dist_clima_acumulada += dist_por_muestra
+                    # Viento previsto en este punto, a la hora exacta de paso
+                    hora_estimada = hora_actual_ruta + timedelta(hours=dist_acumulada / vel_media)
+                    viento = viento_en_instante(previsiones[i], hora_estimada)
+                    if viento is None:
+                        sin_datos += 1
+                        viento = (0, 0, 0)
+                    vel_viento_actual, dir_viento_actual, racha_actual = viento
+                    horas_paso.append(hora_estimada)
+                    rachas.append(racha_actual)
                     
                     # El ángulo relativo se calcula SIEMPRE, adaptándose a las curvas
                     angulo_relativo = math.radians(dir_viento_actual - bearing)
@@ -185,15 +222,20 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
 
                 # --- 4. MAPA CON HOVER SINCRONIZADO ---
                 hover_texts = []
-                puntos_por_tramo = max(1, len(lats) // muestras)
+                # Cada punto del trazado toma la muestra que le corresponde por distancia
+                recorrido = [0.0]
+                for i in range(1, len(lats)):
+                    dx = (lngs[i] - lngs[i-1]) * math.cos(math.radians(lats[i]))
+                    recorrido.append(recorrido[-1] + math.hypot(dx, lats[i] - lats[i-1]))
                 for i in range(len(lats)):
-                    idx_aprox = min(i // puntos_por_tramo, muestras - 1)
+                    idx_aprox = round(recorrido[i] / (recorrido[-1] or 1) * (muestras - 1))
                     viento_redondeado = round(y_wind[idx_aprox], 1)
                     tipo_viento_hover = "Viento en contra" if viento_redondeado > 0 else "Viento a favor"
                     
                     texto = (f"📍 Elevación: {round(y_elev[idx_aprox], 1)}m<br>"
                              f"💨 {tipo_viento_hover}: {abs(viento_redondeado)} km/h<br>"
-                             f"📏 Km estimado: {round(x_dist[idx_aprox], 1)}")
+                             f"📏 Km estimado: {round(x_dist[idx_aprox], 1)}<br>"
+                             f"🕒 Paso: {horas_paso[idx_aprox].strftime('%H:%M')}")
                     hover_texts.append(texto)
 
                 fig_mapa = go.Figure(go.Scattermap(
@@ -235,7 +277,8 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                     # Más viento, flecha más larga
                     longitud = extension * 0.06 * (0.5 + 0.5 * velocidad / vel_maxima)
                     f_lats, f_lons = crear_flecha(*coords_muestras[i], direccion, longitud)
-                    texto = (f"💨 {nombre}: {velocidad} km/h<br>"
+                    texto = (f"🕒 {horas_paso[i].strftime('%H:%M')}<br>"
+                             f"💨 {nombre}: {velocidad:.1f} km/h (rachas {rachas[i]:.0f})<br>"
                              f"🧭 Sopla desde {round(direccion)}°<br>"
                              f"📏 Km {round(x_dist[i], 1)}")
                     flechas[nombre]["lat"] += f_lats
@@ -254,8 +297,8 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                             name=nombre
                         ))
                 
-                if all(v <= 0 for v, _, _ in viento_muestras):
-                    st.warning("No hay datos de viento para esa fecha (o hay calma total): no se dibujan flechas.")
+                if sin_datos:
+                    st.warning(f"{sin_datos} de {muestras} puntos no tienen previsión para esa fecha y hora: ahí no se dibujan flechas y la gráfica marca 0.")
                 
                 fig_mapa.update_layout(
                     title_text="Mapa Interactivo de la Ruta",
@@ -286,9 +329,13 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
 # --- 6. EXPORTAR A EXCEL ---
                 # Crear una tabla (DataFrame) con los datos continuos de la ruta
                 df_telemetria = pd.DataFrame({
+                    "Hora de paso": [h.strftime('%d/%m %H:%M') for h in horas_paso],
                     "Distancia Acumulada (km)": [round(x, 2) for x in x_dist],
                     "Elevación (m)": [round(y, 1) for y in y_elev],
-                    "Viento en contra (km/h)": [round(v, 1) for v in y_wind]
+                    "Viento en contra (km/h)": [round(v, 1) for v in y_wind],
+                    "Velocidad del viento (km/h)": [round(v, 1) for v, _, _ in viento_muestras],
+                    "Dirección de origen (°)": [round(d) for _, d, _ in viento_muestras],
+                    "Rachas (km/h)": [round(r, 1) for r in rachas]
                 })
                 
                 # Crear el archivo Excel en la memoria del servidor
