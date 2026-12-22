@@ -50,6 +50,24 @@ def obtener_datos_viento_futuro(lat, lon, hora_estimada):
             return 0, 0
     return 0, 0
 
+def crear_flecha(lat, lon, dir_viento, longitud):
+    """Segmentos de una flecha centrada en (lat, lon) que apunta HACIA donde sopla el viento.
+    dir_viento es la dirección DESDE la que sopla (convención meteorológica)."""
+    rumbo = math.radians((dir_viento + 180) % 360)
+    escala_lon = 1 / math.cos(math.radians(lat))  # corrige la deformación de la longitud
+
+    def desplazar(la, lo, angulo, d):
+        return la + d * math.cos(angulo), lo + d * math.sin(angulo) * escala_lon
+
+    cola = desplazar(lat, lon, rumbo, -longitud / 2)
+    punta = desplazar(lat, lon, rumbo, longitud / 2)
+    ala_izq = desplazar(*punta, rumbo + math.radians(150), longitud * 0.35)
+    ala_der = desplazar(*punta, rumbo - math.radians(150), longitud * 0.35)
+
+    puntos = [cola, punta, None, ala_izq, punta, ala_der, None]  # None corta la línea
+    return ([p[0] if p else None for p in puntos],
+            [p[1] if p else None for p in puntos])
+
 # --- INTERFAZ DE USUARIO ---
 col1, col2 = st.columns(2)
 with col1:
@@ -104,9 +122,11 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                 x_dist = []
                 y_elev = []
                 y_wind = []
+                coords_muestras = []  # (lat, lon) de cada muestra
+                viento_muestras = []  # (velocidad, dirección, rumbo de la ruta)
                 
                 dist_clima_acumulada = 1000 # Forzamos la lectura de Open-Meteo en el punto 0
-                FRECUENCIA_CLIMA_KM = 330  
+                FRECUENCIA_CLIMA_KM = 15  # una consulta meteorológica cada 15 km
                 vel_viento_actual, dir_viento_actual = 0, 0
                 elevacion_total = 0
                 
@@ -134,7 +154,7 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                         prev_lon = datos_elevacion[i-1]['location']['lng']
                         bearing = calcular_bearing(prev_lat, prev_lon, lat, lon)
                     
-                    # Caché meteorológica: consulta Open-Meteo solo cada 12 km
+                    # Caché meteorológica: consulta Open-Meteo solo cada FRECUENCIA_CLIMA_KM
                     if dist_clima_acumulada >= FRECUENCIA_CLIMA_KM:
                         tiempo_horas = dist_acumulada / vel_media
                         hora_estimada = hora_actual_ruta + timedelta(hours=tiempo_horas)
@@ -147,6 +167,8 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                     angulo_relativo = math.radians(dir_viento_actual - bearing)
                     viento_en_contra = vel_viento_actual * math.cos(angulo_relativo)
                     y_wind.append(viento_en_contra)
+                    coords_muestras.append((lat, lon))
+                    viento_muestras.append((vel_viento_actual, dir_viento_actual, bearing))
 
                 # --- 3. DIBUJAR LA GRÁFICA INTERACTIVA ---
                 fig = make_subplots(specs=[[{"secondary_y": True}]])
@@ -178,20 +200,72 @@ if st.button("Analizar Ruta Dinámica", type="primary"):
                     mode="lines+markers",
                     lon=lngs,
                     lat=lats,
-                    line=dict(width=4, color='#E50914'),
+                    line=dict(width=4, color='#333333'),
                     marker=dict(size=4, opacity=0),
                     name="Ruta",
                     text=hover_texts,
                     hoverinfo="text"
                 ))
                 
+                # Flechas de viento: unas 20 repartidas a lo largo de la ruta
+                extension = max(max(lats) - min(lats),
+                                (max(lngs) - min(lngs)) * math.cos(math.radians(sum(lats)/len(lats))),
+                                0.02)  # tamaño de la ruta en grados
+                vel_maxima = max(v for v, _, _ in viento_muestras) or 1
+                categorias = {
+                    "Viento en contra": "#D7191C",
+                    "Viento lateral": "#F57C00",
+                    "Viento a favor": "#1A9641",
+                }
+                flechas = {nombre: {"lat": [], "lon": [], "text": []} for nombre in categorias}
+                paso_flecha = max(1, muestras // 20)
+
+                for i in range(paso_flecha // 2, muestras, paso_flecha):
+                    velocidad, direccion, rumbo = viento_muestras[i]
+                    if velocidad <= 0:
+                        continue
+                    componente = math.cos(math.radians(direccion - rumbo))
+                    if componente > 0.5:        # hasta 60° de frente
+                        nombre = "Viento en contra"
+                    elif componente < -0.5:     # hasta 60° por detrás
+                        nombre = "Viento a favor"
+                    else:
+                        nombre = "Viento lateral"
+
+                    # Más viento, flecha más larga
+                    longitud = extension * 0.06 * (0.5 + 0.5 * velocidad / vel_maxima)
+                    f_lats, f_lons = crear_flecha(*coords_muestras[i], direccion, longitud)
+                    texto = (f"💨 {nombre}: {velocidad} km/h<br>"
+                             f"🧭 Sopla desde {round(direccion)}°<br>"
+                             f"📏 Km {round(x_dist[i], 1)}")
+                    flechas[nombre]["lat"] += f_lats
+                    flechas[nombre]["lon"] += f_lons
+                    flechas[nombre]["text"] += [texto] * len(f_lats)
+
+                for nombre, color in categorias.items():
+                    if flechas[nombre]["lat"]:
+                        fig_mapa.add_trace(go.Scattermap(
+                            mode="lines",
+                            lat=flechas[nombre]["lat"],
+                            lon=flechas[nombre]["lon"],
+                            text=flechas[nombre]["text"],
+                            hoverinfo="text",
+                            line=dict(width=3, color=color),
+                            name=nombre
+                        ))
+                
+                if all(v <= 0 for v, _, _ in viento_muestras):
+                    st.warning("No hay datos de viento para esa fecha (o hay calma total): no se dibujan flechas.")
+                
                 fig_mapa.update_layout(
                     title_text="Mapa Interactivo de la Ruta",
                     map_style="open-street-map",
-                    map_zoom=6.5,
+                    map_zoom=max(3, min(13, math.log2(360 / extension) - 0.7)),
                     map_center={"lat": sum(lats)/len(lats), "lon": sum(lngs)/len(lngs)},
                     margin={"r":0, "t":40, "l":0, "b":0},
-                    height=500
+                    height=500,
+                    legend=dict(orientation="h", y=0, x=0, bgcolor="rgba(255,255,255,0.85)",
+                                font=dict(color="#222222"))
                 )
                 st.plotly_chart(fig_mapa, use_container_width=True)
                 
